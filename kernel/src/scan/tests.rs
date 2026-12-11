@@ -3298,3 +3298,183 @@ mod scan_metadata_completed_tests {
         );
     }
 }
+
+// TEMPORARY (tmp_nan_stats_read follow-up): float checkpoint row-group probe. Not for merge.
+mod tmp_nan_stats_read_checkpoint_float {
+    use super::*;
+    use crate::arrow::array::{ArrayRef, Float64Array, Int64Array};
+    use crate::expressions::Scalar;
+    use crate::parquet::file::properties::WriterProperties;
+    use crate::parquet::file::reader::FileReader as _;
+    use crate::parquet::file::statistics::Statistics;
+
+    type Rows = (Vec<Option<f64>>, Vec<Option<f64>>);
+
+    fn checkpoint_bytes(groups: &[Rows]) -> Bytes {
+        let stat_fields = |t: ArrowDataType| Fields::from(vec![Field::new("d", t, true)]);
+        let value_fields = stat_fields(ArrowDataType::Float64);
+        let null_fields = stat_fields(ArrowDataType::Int64);
+        let stats_fields = Fields::from(vec![
+            Field::new(
+                "maxValues",
+                ArrowDataType::Struct(value_fields.clone()),
+                true,
+            ),
+            Field::new(
+                "minValues",
+                ArrowDataType::Struct(value_fields.clone()),
+                true,
+            ),
+            Field::new(
+                "nullCount",
+                ArrowDataType::Struct(null_fields.clone()),
+                true,
+            ),
+            Field::new("numRecords", ArrowDataType::Int64, true),
+        ]);
+        let add_fields = Fields::from(vec![Field::new(
+            "stats_parsed",
+            ArrowDataType::Struct(stats_fields.clone()),
+            true,
+        )]);
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "add",
+            ArrowDataType::Struct(add_fields.clone()),
+            true,
+        )]));
+        let props = WriterProperties::builder().build();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema.clone(), Some(props)).unwrap();
+        for (max, min) in groups {
+            let n = max.len();
+            let mk = |v: &[Option<f64>]| -> ArrayRef { Arc::new(Float64Array::from(v.to_vec())) };
+            let max_s = StructArray::try_new(value_fields.clone(), vec![mk(max)], None).unwrap();
+            let min_s = StructArray::try_new(value_fields.clone(), vec![mk(min)], None).unwrap();
+            let null_s = StructArray::try_new(
+                null_fields.clone(),
+                vec![Arc::new(Int64Array::from(vec![0i64; n])) as ArrayRef],
+                None,
+            )
+            .unwrap();
+            let num = Arc::new(Int64Array::from(vec![3i64; n])) as ArrayRef;
+            let stats = StructArray::try_new(
+                stats_fields.clone(),
+                vec![
+                    Arc::new(max_s) as ArrayRef,
+                    Arc::new(min_s) as ArrayRef,
+                    Arc::new(null_s) as ArrayRef,
+                    num,
+                ],
+                None,
+            )
+            .unwrap();
+            let add =
+                StructArray::try_new(add_fields.clone(), vec![Arc::new(stats) as ArrayRef], None)
+                    .unwrap();
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(add)]).unwrap();
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+        Bytes::from(buf)
+    }
+
+    fn footer(bytes: &Bytes, path: &str) -> String {
+        let reader =
+            crate::parquet::file::reader::SerializedFileReader::new(bytes.clone()).unwrap();
+        let meta = reader.metadata();
+        let rg = meta.row_group(0);
+        for c in rg.columns() {
+            if c.column_path().string() == path {
+                return match c.statistics() {
+                    Some(Statistics::Double(s)) => format!(
+                        "min={:?} max={:?} null_count={:?}",
+                        s.min_opt(),
+                        s.max_opt(),
+                        s.null_count_opt()
+                    ),
+                    other => format!("{other:?}"),
+                };
+            }
+        }
+        "absent".into()
+    }
+
+    fn run(name: &str, groups: &[Rows], pred: Pred) {
+        let bytes = checkpoint_bytes(groups);
+        let meta =
+            build_checkpoint_meta_predicate(&pred, &HashSet::new(), &all_referenced_columns(&pred));
+        let surviving = match &meta {
+            Some(m) => apply_row_group_filter(bytes.clone(), m),
+            None => 0,
+        };
+        println!(
+            "CASE {name}: pred={pred:?} meta_pred_some={} surviving_rows={surviving}/{} \
+             footer max: {} | footer min: {}",
+            meta.is_some(),
+            groups.iter().map(|g| g.0.len()).sum::<usize>(),
+            footer(&bytes, "add.stats_parsed.maxValues.d"),
+            footer(&bytes, "add.stats_parsed.minValues.d"),
+        );
+    }
+
+    #[test]
+    fn tmp_nan_stats_read_checkpoint_float_row_groups() {
+        let nan = Some(f64::NAN);
+        let neg_nan = Some(f64::from_bits(f64::NAN.to_bits() | (1 << 63)));
+        let d = |v: f64| Some(v);
+        let lit = |v: f64| crate::expressions::Expression::literal(Scalar::Double(v));
+        let c = || crate::expressions::Expression::column(["d"]);
+        let gt = |v: f64| Pred::gt(c(), lit(v));
+        let ge = |v: f64| Pred::ge(c(), lit(v));
+        let lt = |v: f64| Pred::lt(c(), lit(v));
+        let le = |v: f64| Pred::le(c(), lit(v));
+        let eq = |v: f64| Pred::eq(c(), lit(v));
+
+        run(
+            "a max{NaN,5} d>6",
+            &[(vec![nan, d(5.0)], vec![d(1.0), d(1.0)])],
+            gt(6.0),
+        );
+        run(
+            "b max{NaN,5} d>=5",
+            &[(vec![nan, d(5.0)], vec![d(1.0), d(1.0)])],
+            ge(5.0),
+        );
+        run(
+            "c1 min{NaN,1} max{NaN,5} d=NaN",
+            &[(vec![nan, d(5.0)], vec![nan, d(1.0)])],
+            eq(f64::NAN),
+        );
+        run(
+            "c2 min{NaN,1} max{NaN,5} d>=NaN",
+            &[(vec![nan, d(5.0)], vec![nan, d(1.0)])],
+            ge(f64::NAN),
+        );
+        run(
+            "d min{NaN,7} max{NaN,7} d<6",
+            &[(vec![nan, d(7.0)], vec![nan, d(7.0)])],
+            lt(6.0),
+        );
+        run(
+            "e1 max{-0,-0} d>=0",
+            &[(vec![d(-0.0), d(-0.0)], vec![d(-0.0), d(-0.0)])],
+            ge(0.0),
+        );
+        run(
+            "e2 max{-0,-0} d=0",
+            &[(vec![d(-0.0), d(-0.0)], vec![d(-0.0), d(-0.0)])],
+            eq(0.0),
+        );
+        run(
+            "e3 min{0,0} d<=-0",
+            &[(vec![d(0.0), d(0.0)], vec![d(0.0), d(0.0)])],
+            le(-0.0),
+        );
+        run(
+            "f neg-NaN max{-NaN,5} d>6",
+            &[(vec![neg_nan, d(5.0)], vec![d(1.0), d(1.0)])],
+            gt(6.0),
+        );
+    }
+}
